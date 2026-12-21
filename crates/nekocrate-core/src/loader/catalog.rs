@@ -3,12 +3,19 @@ use serde_json::Value;
 use std::{cmp::Ordering, collections::BTreeMap};
 
 const FORGE: &str = "https://files.minecraftforge.net/net/minecraftforge/forge/maven-metadata.json";
+const FORGE_XML: &str =
+    "https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml";
 const PROMOTIONS: &str =
     "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json";
+const BMCLAPI_PROMOTIONS: &str = "https://bmclapi2.bangbang93.com/forge/promos";
 const NEOFORGE: &str =
     "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge";
+const NEOFORGE_XML: &str =
+    "https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml";
 const NEOFORGE_LEGACY: &str =
     "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/forge";
+const NEOFORGE_LEGACY_XML: &str =
+    "https://maven.neoforged.net/releases/net/neoforged/forge/maven-metadata.xml";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LoaderVersion {
@@ -22,13 +29,17 @@ struct NeoCatalog {
     versions: Vec<String>,
 }
 
-async fn cached_json<T: serde::de::DeserializeOwned + Serialize>(
+async fn cached_with<T, F, Fut>(
     root: &Path,
     name: &str,
-    url: &str,
-    downloader: &Downloader,
     cancel: &CancellationToken,
-) -> Result<T> {
+    fetch: F,
+) -> Result<T>
+where
+    T: serde::de::DeserializeOwned + Serialize,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
     let path = root.join("metadata/loaders").join(format!("{name}.json"));
     let cached = storage::read_json::<T>(&path).ok();
     let fresh = std::fs::metadata(&path)
@@ -39,7 +50,7 @@ async fn cached_json<T: serde::de::DeserializeOwned + Serialize>(
     if fresh && let Some(value) = cached {
         return Ok(value);
     }
-    match downloader.json::<T>(url, cancel).await {
+    match fetch().await {
         Ok(value) => {
             storage::write_json(&path, &value)?;
             Ok(value)
@@ -49,6 +60,61 @@ async fn cached_json<T: serde::de::DeserializeOwned + Serialize>(
             cached.ok_or(error)
         }
     }
+}
+
+async fn cached_json<T: serde::de::DeserializeOwned + Serialize>(
+    root: &Path,
+    name: &str,
+    url: &str,
+    downloader: &Downloader,
+    cancel: &CancellationToken,
+) -> Result<T> {
+    cached_with(root, name, cancel, || downloader.json::<T>(url, cancel)).await
+}
+
+fn parse_maven_metadata_versions(xml: &str) -> Result<Vec<String>> {
+    let scope = xml
+        .split_once("<versions>")
+        .and_then(|(_, rest)| rest.split_once("</versions>"))
+        .map_or(xml, |(inner, _)| inner);
+    let mut versions = Vec::new();
+    let mut cursor = scope;
+    while let Some((_, after_open)) = cursor.split_once("<version>") {
+        let Some((value, rest)) = after_open.split_once("</version>") else {
+            break;
+        };
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            versions.push(trimmed.to_owned());
+        }
+        cursor = rest;
+    }
+    if versions.is_empty() {
+        bail!("无法解析 Maven 版本目录");
+    }
+    Ok(versions)
+}
+
+fn group_forge_versions(versions: Vec<String>) -> BTreeMap<String, Vec<String>> {
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for version in versions {
+        if let Some((game, _)) = version.split_once('-') {
+            grouped.entry(game.to_owned()).or_default().push(version);
+        }
+    }
+    grouped
+}
+
+fn bmclapi_promos_to_value(entries: &[Value]) -> Value {
+    let mut promos = serde_json::Map::new();
+    for entry in entries {
+        if let Some(name) = entry["name"].as_str()
+            && let Some(version) = entry["build"]["version"].as_str()
+        {
+            promos.insert(name.to_owned(), Value::String(version.to_owned()));
+        }
+    }
+    serde_json::json!({ "promos": promos })
 }
 
 pub(super) async fn versions(
@@ -82,29 +148,86 @@ pub(super) async fn versions(
             {
                 return Ok(vec![]);
             }
-            let versions: BTreeMap<String, Vec<String>> =
-                cached_json(root, "forge", FORGE, downloader, cancel).await?;
-            let promotions: Value =
+            let versions: BTreeMap<String, Vec<String>> = if downloader.download_source()
+                == "official"
+            {
+                cached_json(root, "forge", FORGE, downloader, cancel).await?
+            } else {
+                cached_with(root, "forge", cancel, || async {
+                    match downloader.text(FORGE_XML, 4 * 1024 * 1024, cancel).await {
+                        Ok(xml) => Ok(group_forge_versions(parse_maven_metadata_versions(&xml)?)),
+                        Err(error) => {
+                            crate::download::check_cancel(cancel)?;
+                            if downloader.download_source() == "auto" {
+                                downloader.json(FORGE, cancel).await.map_err(|_| error)
+                            } else {
+                                Err(error)
+                            }
+                        }
+                    }
+                })
+                .await?
+            };
+            let promotions: Value = if downloader.download_source() == "official" {
                 cached_json(root, "forge-promotions", PROMOTIONS, downloader, cancel)
                     .await
-                    .unwrap_or(Value::Null);
+                    .unwrap_or(Value::Null)
+            } else {
+                cached_with(root, "forge-promotions", cancel, || async {
+                    match downloader
+                        .json::<Vec<Value>>(BMCLAPI_PROMOTIONS, cancel)
+                        .await
+                    {
+                        Ok(entries) => Ok(bmclapi_promos_to_value(&entries)),
+                        Err(error) => {
+                            crate::download::check_cancel(cancel)?;
+                            if downloader.download_source() == "auto" {
+                                downloader.json(PROMOTIONS, cancel).await.map_err(|_| error)
+                            } else {
+                                Err(error)
+                            }
+                        }
+                    }
+                })
+                .await
+                .unwrap_or(Value::Null)
+            };
             crate::download::check_cancel(cancel)?;
             forge_versions(game, &versions, &promotions)
         }
         "neoforge" => {
             let legacy = game == "1.20.1";
-            let value: NeoCatalog = cached_json(
-                root,
-                if legacy {
-                    "neoforge-legacy"
-                } else {
-                    "neoforge"
-                },
-                if legacy { NEOFORGE_LEGACY } else { NEOFORGE },
-                downloader,
-                cancel,
-            )
-            .await?;
+            let cache_name = if legacy {
+                "neoforge-legacy"
+            } else {
+                "neoforge"
+            };
+            let json_url = if legacy { NEOFORGE_LEGACY } else { NEOFORGE };
+            let xml_url = if legacy {
+                NEOFORGE_LEGACY_XML
+            } else {
+                NEOFORGE_XML
+            };
+            let value: NeoCatalog = if downloader.download_source() == "official" {
+                cached_json(root, cache_name, json_url, downloader, cancel).await?
+            } else {
+                cached_with(root, cache_name, cancel, || async {
+                    match downloader.text(xml_url, 4 * 1024 * 1024, cancel).await {
+                        Ok(xml) => Ok(NeoCatalog {
+                            versions: parse_maven_metadata_versions(&xml)?,
+                        }),
+                        Err(error) => {
+                            crate::download::check_cancel(cancel)?;
+                            if downloader.download_source() == "auto" {
+                                downloader.json(json_url, cancel).await.map_err(|_| error)
+                            } else {
+                                Err(error)
+                            }
+                        }
+                    }
+                })
+                .await?
+            };
             value
                 .versions
                 .iter()
@@ -366,5 +489,31 @@ mod tests {
         assert!(result[0].recommended);
         assert_eq!(result[0].version, "10.13.4.1614-1.7.10");
         assert!(forge_versions("1.20.1", &versions, &Value::Null).is_empty());
+    }
+    #[test]
+    fn parses_maven_metadata_xml_and_bmclapi_promotions() {
+        let xml = r#"
+            <metadata>
+              <versioning>
+                <versions>
+                  <version>1.20.1-47.3.0</version>
+                  <version>1.20.1-47.3.12</version>
+                  <version>1.21.1-52.0.1</version>
+                </versions>
+              </versioning>
+            </metadata>
+        "#;
+        let parsed = parse_maven_metadata_versions(xml).unwrap();
+        assert_eq!(parsed, ["1.20.1-47.3.0", "1.20.1-47.3.12", "1.21.1-52.0.1"]);
+        let grouped = group_forge_versions(parsed);
+        let promos = bmclapi_promos_to_value(&[serde_json::json!({
+            "name": "1.20.1-recommended",
+            "build": { "version": "47.3.12" }
+        })]);
+        let list = forge_versions("1.20.1", &grouped, &promos);
+        assert_eq!(list.len(), 2);
+        assert!(!list[0].recommended);
+        assert!(list[1].recommended);
+        assert!(parse_maven_metadata_versions("<metadata></metadata>").is_err());
     }
 }

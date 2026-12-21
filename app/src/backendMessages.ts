@@ -231,6 +231,16 @@ export const backendEnglish: Readonly<Record<string, string>> = {
     "The HTTPS certificate is outside its validity period. Check your system date, time and time zone and enable automatic time sync. If your clock is correct, the server certificate may be at fault",
   "HTTPS 证书验证失败，请检查代理或网络的证书配置":
     "HTTPS certificate verification failed. Check your proxy or network certificate configuration",
+  "连接服务器超时，请检查网络、代理设置或切换下载源":
+    "Connection to the server timed out. Check your network, proxy settings, or switch download sources",
+  "请求服务器超时，请检查网络、代理设置或切换下载源":
+    "Request to the server timed out. Check your network, proxy settings, or switch download sources",
+  "服务器或代理拒绝连接，请检查网络与代理设置":
+    "Connection refused by the server or proxy. Check your network and proxy settings",
+  "无法连接到服务器，请检查网络、代理设置或切换下载源":
+    "Could not connect to the server. Check your network, proxy settings, or switch download sources",
+  元数据响应过大: "Metadata response is too large",
+  "无法解析 Maven 版本目录": "Could not parse the Maven version catalog",
   安装加载器: "Installing loader",
   游戏与加载器已安装: "Minecraft and loader installed",
   加载器安装记录与版本目录不匹配:

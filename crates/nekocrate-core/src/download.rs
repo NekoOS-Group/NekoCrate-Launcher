@@ -98,7 +98,7 @@ pub struct Downloader {
     settings: Settings,
     retries: usize,
     metrics: Arc<TransferMetrics>,
-    sources: Arc<Mutex<std::collections::HashMap<String, Arc<OnceCell<usize>>>>>,
+    sources: Arc<Mutex<std::collections::HashMap<String, Arc<OnceCell<String>>>>>,
     locks: Arc<Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>>,
     verification: Arc<crate::verification::VerificationCache>,
     full_verification: bool,
@@ -125,6 +125,38 @@ async fn partial_size(path: &Path) -> Result<u64> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(error) => Err(error.into()),
     }
+}
+
+fn url_origin(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .map(|parsed| parsed.origin().ascii_serialization())
+        .unwrap_or_else(|_| url.to_owned())
+}
+
+fn gradle_module_target(url: &str) -> Option<(String, String)> {
+    let mut parsed = reqwest::Url::parse(url).ok()?;
+    let segments: Vec<String> = parsed
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if segments.len() < 3 {
+        return None;
+    }
+    let filename = segments.last()?.clone();
+    let version = &segments[segments.len() - 2];
+    let artifact = &segments[segments.len() - 3];
+    let prefix = format!("{artifact}-{version}");
+    if !filename.starts_with(&prefix) || filename.ends_with(".module") {
+        return None;
+    }
+    let module_name = format!("{prefix}.module");
+    {
+        let mut path_segments = parsed.path_segments_mut().ok()?;
+        path_segments.pop();
+        path_segments.push(&module_name);
+    }
+    Some((parsed.into(), filename))
 }
 
 fn permanent_http_error(error: &anyhow::Error) -> bool {
@@ -489,13 +521,29 @@ impl Downloader {
             ));
         }
     }
+    pub(crate) fn download_source(&self) -> &str {
+        &self.settings.download_source
+    }
     async fn ordered_urls(&self, url: &str, cancel: &CancellationToken) -> Result<Vec<String>> {
+        Ok(self.ordered_urls_with_health(url, cancel).await?.0)
+    }
+    async fn ordered_urls_with_health(
+        &self,
+        url: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(Vec<String>, bool)> {
         let urls = self.urls(url);
+        if self.settings.download_source != "auto" {
+            if cancel.is_cancelled() {
+                bail!("操作已取消");
+            }
+            return Ok((urls, false));
+        }
         let key = reqwest::Url::parse(url)?
             .host_str()
             .unwrap_or_default()
             .to_owned();
-        self.order_candidates(&key, urls, cancel).await
+        self.order_candidates_with_health(&key, urls, cancel).await
     }
     async fn file_urls(&self, url: &str, cancel: &CancellationToken) -> Result<Vec<String>> {
         let mut urls = self.ordered_urls(url, cancel).await?;
@@ -506,20 +554,34 @@ impl Downloader {
         }
         Ok(urls)
     }
+    #[cfg(test)]
     async fn order_candidates(
+        &self,
+        key: &str,
+        urls: Vec<String>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<String>> {
+        Ok(self
+            .order_candidates_with_health(key, urls, cancel)
+            .await?
+            .0)
+    }
+    async fn order_candidates_with_health(
         &self,
         key: &str,
         mut urls: Vec<String>,
         cancel: &CancellationToken,
-    ) -> Result<Vec<String>> {
+    ) -> Result<(Vec<String>, bool)> {
         if cancel.is_cancelled() {
             bail!("操作已取消");
         }
         if urls.len() < 2 {
-            return Ok(urls);
+            return Ok((urls, false));
         }
         // Race response headers once per host and task, not large response bodies
         // or every asset. Concurrent downloads share the same in-flight probe.
+        // Cache only a verified healthy origin so a missing sidecar (e.g. 404
+        // .sha1 on mirrors) does not pin subsequent downloads to a timed-out host.
         let choice = self
             .sources
             .lock()
@@ -529,19 +591,26 @@ impl Downloader {
             .clone();
         let selected = tokio::select! {
             _ = cancel.cancelled() => bail!("操作已取消"),
-            index = choice.get_or_init(|| async {
-                let mut probes: futures_util::stream::FuturesUnordered<_> = urls.iter().enumerate().map(|(index, url)| async move {
+            origin = choice.get_or_try_init(|| async {
+                let mut probes: futures_util::stream::FuturesUnordered<_> = urls.iter().map(|url| async move {
                     let response = self.client.head(url).timeout(Duration::from_secs(3)).send().await;
-                    (index, response.is_ok_and(|r| r.status().is_success()))
+                    (url_origin(url), response.is_ok_and(|r| r.status().is_success()))
                 }).collect();
-                while let Some((index, success)) = probes.next().await {
-                    if success { return index; }
+                while let Some((origin, success)) = probes.next().await {
+                    if success {
+                        return Ok(origin);
+                    }
                 }
-                0 // Both probes failed: normal requests still get retries/fallback.
-            }) => *index,
+                Err(())
+            }) => origin.ok().cloned(),
         };
-        urls.swap(0, selected);
-        Ok(urls)
+        if let Some(winner) = selected
+            && let Some(position) = urls.iter().position(|url| url_origin(url) == winner)
+        {
+            urls.swap(0, position);
+            return Ok((urls, true));
+        }
+        Ok((urls, false))
     }
     pub async fn json<T: serde::de::DeserializeOwned>(
         &self,
@@ -573,12 +642,77 @@ impl Downloader {
         }
         bail!("无法获取元数据，请检查网络或切换下载源：{last}")
     }
+    pub(crate) async fn text(
+        &self,
+        url: &str,
+        max_bytes: usize,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        let mut last = String::new();
+        for candidate in self.ordered_urls(url, cancel).await? {
+            for attempt in 0..=self.retries {
+                let result: Result<String> = tokio::select! {
+                    _ = cancel.cancelled() => bail!("操作已取消"),
+                    r = async {
+                        let mut response = self.client.get(&candidate).timeout(Duration::from_secs(30)).send().await?.error_for_status()?;
+                        let mut bytes = Vec::new();
+                        while let Some(chunk) = response.chunk().await? {
+                            if bytes.len() + chunk.len() > max_bytes {
+                                bail!("元数据响应过大");
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Ok(String::from_utf8(bytes)?)
+                    } => r,
+                };
+                match result {
+                    Ok(text) => return Ok(text),
+                    Err(error) => {
+                        let certificate = crate::network::is_certificate_error(&error);
+                        let permanent = permanent_http_error(&error);
+                        last = format!("{:#}", crate::network::explain_error(error));
+                        if certificate || permanent {
+                            break;
+                        }
+                    }
+                }
+                if attempt < self.retries {
+                    tokio::select! {
+                        _ = cancel.cancelled() => bail!("操作已取消"),
+                        _ = tokio::time::sleep(Duration::from_millis(300 * (1 << attempt))) => {}
+                    }
+                }
+            }
+        }
+        bail!("无法获取元数据，请检查网络或切换下载源：{last}")
+    }
     /// Maven profiles can omit hashes; fetch the repository's small SHA-1 sidecar
     /// through the same proxy/source policy before adding a file to the cache.
+    /// When mirrors omit `.sha1` sidecars (e.g. NeoForge on BMCLAPI/university
+    /// mirrors), fall back to the artifact's official Gradle `.module` metadata.
     pub async fn maven_sha1(&self, url: &str, cancel: &CancellationToken) -> Result<String> {
+        let module_target = gradle_module_target(url);
+        let (candidates, probed_ok) = self
+            .ordered_urls_with_health(&format!("{url}.sha1"), cancel)
+            .await?;
+        let mut tried_module = false;
+        // In auto mode with mirrors, if no .sha1 candidate passed the quick HEAD
+        // probe (mirrors returned 404 while official timed out), check Gradle
+        // .module metadata before stalling through long connect-timeout retries.
+        if !probed_ok
+            && self.settings.download_source == "auto"
+            && candidates.len() > 1
+            && let Some((module_url, filename)) = &module_target
+        {
+            tried_module = true;
+            if let Ok(hash) = self.gradle_module_sha1(module_url, filename, cancel).await {
+                return Ok(hash);
+            }
+            check_cancel(cancel)?;
+        }
         let mut last = String::new();
-        for candidate in self.ordered_urls(&format!("{url}.sha1"), cancel).await? {
-            for _ in 0..=self.retries {
+        for candidate in candidates {
+            for attempt in 0..=self.retries {
                 let result: Result<String> = tokio::select! {
                     _ = cancel.cancelled() => bail!("操作已取消"),
                     r = async {
@@ -605,9 +739,44 @@ impl Downloader {
                         }
                     }
                 }
+                if attempt < self.retries {
+                    tokio::select! {
+                        _ = cancel.cancelled() => bail!("操作已取消"),
+                        _ = tokio::time::sleep(Duration::from_millis(300 * (1 << attempt))) => {}
+                    }
+                }
+            }
+        }
+        if !tried_module && let Some((module_url, filename)) = &module_target {
+            match self.gradle_module_sha1(module_url, filename, cancel).await {
+                Ok(hash) => return Ok(hash),
+                Err(_) => check_cancel(cancel)?,
             }
         }
         bail!("无法获取依赖校验值：{last}")
+    }
+    async fn gradle_module_sha1(
+        &self,
+        module_url: &str,
+        filename: &str,
+        cancel: &CancellationToken,
+    ) -> Result<String> {
+        let text = self.text(module_url, 2 * 1024 * 1024, cancel).await?;
+        let value: serde_json::Value = serde_json::from_str(&text)?;
+        let hash = value["variants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|variant| variant["files"].as_array().into_iter().flatten())
+            .find(|file| {
+                file["name"].as_str() == Some(filename) || file["url"].as_str() == Some(filename)
+            })
+            .and_then(|file| file["sha1"].as_str())
+            .unwrap_or("");
+        if hash.len() != 40 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+            bail!("Maven 校验值无效");
+        }
+        Ok(hash.to_ascii_lowercase())
     }
     pub async fn verified(path: &Path, hash: &str, sha256: bool, size: u64) -> Result<bool> {
         crate::verification::verify_full(path, hash, sha256, size).await
@@ -2330,6 +2499,136 @@ mod tests {
                 let (_stream, _) = accepted.unwrap();
                 cancel.cancel();
                 assert!(operation.await.unwrap_err().to_string().contains("取消"));
+            }
+        }
+    }
+    #[tokio::test]
+    async fn failed_probe_does_not_poison_later_candidate_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = Downloader::new(
+            temp.path(),
+            Settings {
+                proxy_mode: "none".into(),
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        let (first_bad, s1) = crate::test_http::serve(vec![(404, String::new())]).await;
+        let (second_bad, s2) = crate::test_http::serve(vec![(404, String::new())]).await;
+        let (first_result, probed) = d
+            .order_candidates_with_health(
+                "neoforge",
+                vec![first_bad.clone(), second_bad.clone()],
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!probed);
+        assert_eq!(first_result, [first_bad, second_bad]);
+        s1.await.unwrap();
+        s2.await.unwrap();
+
+        let (still_bad, s3) = crate::test_http::serve(vec![(404, String::new())]).await;
+        let (healthy, s4) = crate::test_http::serve(vec![(200, String::new())]).await;
+        let (second_result, probed) = d
+            .order_candidates_with_health(
+                "neoforge",
+                vec![still_bad, healthy.clone()],
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(probed);
+        assert_eq!(second_result[0], healthy);
+        s4.await.unwrap();
+        s3.abort();
+    }
+    #[tokio::test]
+    async fn maven_sha1_falls_back_to_gradle_module_and_retries_transient_errors() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = Downloader::new(
+            temp.path(),
+            Settings {
+                proxy_mode: "none".into(),
+                download_source: "official".into(),
+                ..Settings::default()
+            },
+        )
+        .unwrap()
+        .with_retries(1);
+        let expected = "f801601bafa7f5957295353930e2cb61dcfddc6c";
+        let module_json = serde_json::json!({
+            "formatVersion": "1.1",
+            "variants": [
+                {
+                    "name": "installerJar",
+                    "files": [
+                        {
+                            "name": "neoforge-21.1.264-installer.jar",
+                            "url": "neoforge-21.1.264-installer.jar",
+                            "sha1": expected.to_uppercase()
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+        let (url, server) = crate::test_http::serve(vec![
+            (404, "Not Found".into()),
+            (503, "retry".into()),
+            (200, module_json),
+        ])
+        .await;
+        let artifact =
+            format!("{url}/net/neoforged/neoforge/21.1.264/neoforge-21.1.264-installer.jar");
+        let hash = d
+            .maven_sha1(&artifact, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(hash, expected);
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].starts_with(
+            "GET /net/neoforged/neoforge/21.1.264/neoforge-21.1.264-installer.jar.sha1 "
+        ));
+        assert!(
+            requests[1]
+                .starts_with("GET /net/neoforged/neoforge/21.1.264/neoforge-21.1.264.module ")
+        );
+        assert!(
+            requests[2]
+                .starts_with("GET /net/neoforged/neoforge/21.1.264/neoforge-21.1.264.module ")
+        );
+        assert!(gradle_module_target(&format!("{url}/invalid.jar")).is_none());
+    }
+    #[tokio::test]
+    #[ignore = "Fetches NeoForge 21.1.264 installer and checksum from public mirrors into a temp dir"]
+    async fn live_neoforge_installer_checksum_and_download_succeed_through_mirrors() {
+        let url = "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.264/neoforge-21.1.264-installer.jar";
+        let cancel = CancellationToken::new();
+        for source in ["auto", "bmclapi", "ustc"] {
+            let temp = tempfile::tempdir().unwrap();
+            let d = Downloader::new(
+                temp.path(),
+                Settings {
+                    download_source: source.into(),
+                    ..Settings::default()
+                },
+            )
+            .unwrap();
+            let hash = d.maven_sha1(url, &cancel).await.unwrap();
+            assert_eq!(hash, "f801601bafa7f5957295353930e2cb61dcfddc6c", "{source}");
+            if source == "auto" {
+                let spec = FileSpec {
+                    url: url.into(),
+                    path: temp.path().join("installer.jar"),
+                    hash,
+                    sha256: false,
+                    size: 0,
+                };
+                let sink: EventSink = Arc::new(|_| {});
+                d.file(&spec, &cancel, &sink).await.unwrap();
+                assert_eq!(std::fs::metadata(&spec.path).unwrap().len(), 6_992_411);
             }
         }
     }

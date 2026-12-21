@@ -82,6 +82,12 @@ test("后台阶段、错误链和动态提示译为英文，路径与未知原�
     "Could not fetch metadata. Check your connection or change the download source: Operation cancelled",
   );
   assert.equal(
+    translateMessage(
+      "无法获取依赖校验值：连接服务器超时，请检查网络、代理设置或切换下载源: client error (Connect): operation timed out",
+    ),
+    "Could not fetch library checksum: Connection to the server timed out. Check your network, proxy settings, or switch download sources: client error (Connect): operation timed out",
+  );
+  assert.equal(
     translateMessage("Minecraft 登录失败（HTTP 403）：Forbidden"),
     "Minecraft sign-in failed (HTTP 403): Forbidden",
   );

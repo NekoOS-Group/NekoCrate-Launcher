@@ -27,15 +27,55 @@ pub fn is_certificate_error(error: &anyhow::Error) -> bool {
         .any(|cause| certificate_error(cause).is_some())
 }
 
+fn io_error_kind(error: &(dyn std::error::Error + 'static)) -> Option<std::io::ErrorKind> {
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        return Some(io.kind());
+    }
+    error.source().and_then(io_error_kind)
+}
+
+fn network_error_hint(error: &anyhow::Error) -> Option<&'static str> {
+    let mut has_reqwest = false;
+    let mut is_connect = false;
+    let mut is_timeout = false;
+    let mut io_timeout = false;
+    let mut io_refused = false;
+    for cause in error.chain() {
+        if let Some(request) = cause.downcast_ref::<reqwest::Error>() {
+            has_reqwest = true;
+            is_connect |= request.is_connect();
+            is_timeout |= request.is_timeout();
+        }
+        match io_error_kind(cause) {
+            Some(std::io::ErrorKind::TimedOut) => io_timeout = true,
+            Some(std::io::ErrorKind::ConnectionRefused) => io_refused = true,
+            _ => {}
+        }
+    }
+    if is_connect && (is_timeout || io_timeout) {
+        Some("连接服务器超时，请检查网络、代理设置或切换下载源")
+    } else if is_timeout || (has_reqwest && io_timeout) {
+        Some("请求服务器超时，请检查网络、代理设置或切换下载源")
+    } else if is_connect && io_refused {
+        Some("服务器或代理拒绝连接，请检查网络与代理设置")
+    } else if is_connect {
+        Some("无法连接到服务器，请检查网络、代理设置或切换下载源")
+    } else {
+        None
+    }
+}
+
 pub fn explain_error(error: anyhow::Error) -> anyhow::Error {
     use rustls::CertificateError::*;
-    let reason = error.chain().find_map(certificate_error);
-    let hint = match reason {
+    let hint = match error.chain().find_map(certificate_error) {
         Some(Expired | ExpiredContext { .. } | NotValidYet | NotValidYetContext { .. }) => {
             "HTTPS 证书不在有效期内，请检查系统日期、时间和时区并开启自动同步；若时间正确，可能是服务器证书异常"
         }
         Some(_) => "HTTPS 证书验证失败，请检查代理或网络的证书配置",
-        None => return error,
+        None => match network_error_hint(&error) {
+            Some(hint) => hint,
+            None => return error,
+        },
     };
     // Several layers may enrich the same error. Keep one actionable hint.
     if error.chain().any(|cause| cause.to_string() == hint) {
@@ -45,8 +85,29 @@ pub fn explain_error(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+pub const DOWNLOAD_SOURCES: &[&str] = &[
+    "auto", "official", "bmclapi", "cernet", "ustc", "zju", "nju", "lzu", "hit",
+];
+
+const BMCLAPI_ROOT: &str = "https://bmclapi2.bangbang93.com";
+
+const UNIVERSITY_MAVEN_MIRRORS: &[(&str, &str)] = &[
+    ("ustc", "https://mirrors.ustc.edu.cn/bmclapi"),
+    ("zju", "https://mirrors.zju.edu.cn/bmclapi"),
+    ("nju", "https://mirror.nju.edu.cn/bmclapi"),
+    ("lzu", "https://mirror.lzu.edu.cn/bmclapi"),
+    ("hit", "https://mirrors.hit.edu.cn/bmclapi"),
+    ("cernet", "https://mirrors.cernet.edu.cn/bmclapi"),
+];
+
+const CENTRAL_MAVEN_MIRRORS: &[&str] = &[
+    "https://maven.aliyun.com/repository/public",
+    "https://mirrors.cloud.tencent.com/nexus/repository/maven-public",
+    "https://repo.huaweicloud.com/repository/maven",
+];
+
 pub fn validate(settings: &Settings) -> Result<()> {
-    if !["auto", "official", "bmclapi"].contains(&settings.download_source.as_str())
+    if !DOWNLOAD_SOURCES.contains(&settings.download_source.as_str())
         || !["auto", "modrinth", "curseforge", "bbsmc"]
             .contains(&settings.mod_download_source.as_str())
     {
@@ -144,7 +205,14 @@ pub fn urls(settings: &Settings, input: &str) -> Vec<String> {
     {
         return original();
     }
-    let prefix = match url.host_str().unwrap_or_default() {
+    enum MirrorTarget<'a> {
+        BmclapiOnly { prefix: &'static str, path: &'a str },
+        LoaderMaven { path: &'a str },
+        CentralMaven { path: &'a str },
+    }
+
+    let path = url.path();
+    let target = match url.host_str().unwrap_or_default() {
         "api.modrinth.com"
         | "cdn.modrinth.com"
         | "api.curseforge.com"
@@ -157,16 +225,111 @@ pub fn urls(settings: &Settings, input: &str) -> Vec<String> {
         "piston-meta.mojang.com"
         | "piston-data.mojang.com"
         | "launchermeta.mojang.com"
-        | "launcher.mojang.com" => "",
-        "resources.download.minecraft.net" => "/assets",
-        "libraries.minecraft.net" => "/maven",
+        | "launcher.mojang.com" => MirrorTarget::BmclapiOnly { prefix: "", path },
+        "resources.download.minecraft.net" => MirrorTarget::BmclapiOnly {
+            prefix: "/assets",
+            path,
+        },
+        "meta.fabricmc.net" => MirrorTarget::BmclapiOnly {
+            prefix: "/fabric-meta",
+            path,
+        },
+        "libraries.minecraft.net" if path.starts_with("/com/mojang/") => {
+            // University BMCLAPI mirrors sync third-party/loader Maven trees, not
+            // Mojang proprietary libraries under com/mojang.
+            MirrorTarget::BmclapiOnly {
+                prefix: "/maven",
+                path,
+            }
+        }
+        "libraries.minecraft.net" | "maven.minecraftforge.net" | "maven.fabricmc.net" => {
+            MirrorTarget::LoaderMaven { path }
+        }
+        "files.minecraftforge.net" => match path.strip_prefix("/maven") {
+            Some(rest) if rest.starts_with('/') => MirrorTarget::LoaderMaven { path: rest },
+            _ => return original(),
+        },
+        "maven.neoforged.net" => match path.strip_prefix("/releases") {
+            Some(rest) if rest.starts_with('/') => MirrorTarget::LoaderMaven { path: rest },
+            _ => return original(),
+        },
+        "repo1.maven.org" => match path.strip_prefix("/maven2") {
+            Some(rest) if rest.starts_with('/') => MirrorTarget::CentralMaven { path: rest },
+            _ => return original(),
+        },
         _ => return original(),
     };
-    let mirror = format!("https://bmclapi2.bangbang93.com{prefix}{}", url.path());
-    match settings.download_source.as_str() {
-        "auto" => vec![input.to_owned(), mirror],
-        "bmclapi" => vec![mirror],
-        _ => original(),
+
+    let source = settings.download_source.as_str();
+    if source == "official" {
+        return original();
+    }
+
+    let university = UNIVERSITY_MAVEN_MIRRORS
+        .iter()
+        .find_map(|(id, root)| (*id == source).then_some(*root));
+
+    match target {
+        MirrorTarget::BmclapiOnly { prefix, path } => {
+            let mirror = format!("{BMCLAPI_ROOT}{prefix}{path}");
+            match source {
+                "auto" => vec![input.to_owned(), mirror],
+                "bmclapi" => vec![mirror],
+                _ if university.is_some() => vec![mirror],
+                _ => original(),
+            }
+        }
+        MirrorTarget::LoaderMaven { path } => {
+            let bmclapi = format!("{BMCLAPI_ROOT}/maven{path}");
+            match source {
+                "auto" => {
+                    let mut result = Vec::with_capacity(2 + UNIVERSITY_MAVEN_MIRRORS.len());
+                    result.push(input.to_owned());
+                    result.push(bmclapi);
+                    for (_, root) in UNIVERSITY_MAVEN_MIRRORS {
+                        result.push(format!("{root}{path}"));
+                    }
+                    result
+                }
+                "bmclapi" => vec![bmclapi],
+                _ => match university {
+                    Some(root) => vec![format!("{root}{path}"), bmclapi],
+                    None => original(),
+                },
+            }
+        }
+        MirrorTarget::CentralMaven { path } => {
+            let bmclapi = format!("{BMCLAPI_ROOT}/maven{path}");
+            match source {
+                "auto" => {
+                    let mut result = Vec::with_capacity(
+                        2 + CENTRAL_MAVEN_MIRRORS.len() + UNIVERSITY_MAVEN_MIRRORS.len(),
+                    );
+                    result.push(input.to_owned());
+                    for root in CENTRAL_MAVEN_MIRRORS {
+                        result.push(format!("{root}{path}"));
+                    }
+                    result.push(bmclapi);
+                    for (_, root) in UNIVERSITY_MAVEN_MIRRORS {
+                        result.push(format!("{root}{path}"));
+                    }
+                    result
+                }
+                "bmclapi" => vec![bmclapi],
+                _ => match university {
+                    Some(root) => {
+                        let mut result = Vec::with_capacity(2 + CENTRAL_MAVEN_MIRRORS.len());
+                        result.push(format!("{root}{path}"));
+                        result.push(bmclapi);
+                        for central in CENTRAL_MAVEN_MIRRORS {
+                            result.push(format!("{central}{path}"));
+                        }
+                        result
+                    }
+                    None => original(),
+                },
+            }
+        }
     }
 }
 
@@ -315,16 +478,162 @@ mod tests {
             ["https://bmclapi2.bangbang93.com/maven/org/example.jar"]
         );
         settings.download_source = "auto".into();
-        assert_eq!(urls(&settings, game).len(), 2);
+        let auto_urls = urls(&settings, game);
+        assert_eq!(auto_urls[0], game);
+        assert!(
+            auto_urls.contains(&"https://bmclapi2.bangbang93.com/maven/org/example.jar".into())
+        );
+        assert!(auto_urls.contains(&"https://mirrors.ustc.edu.cn/bmclapi/org/example.jar".into()));
+        assert!(
+            auto_urls.contains(&"https://mirrors.cernet.edu.cn/bmclapi/org/example.jar".into())
+        );
         for private in [
             "https://libraries.minecraft.net.attacker.test/data",
             "https://libraries.minecraft.net/path?token=secret",
             "https://user:password@libraries.minecraft.net/path",
             "https://login.microsoftonline.com/path",
             "https://cdn.modrinth.com/data/project/version/mod.jar",
+            "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge",
+            "https://files.minecraftforge.net/net/minecraftforge/forge/maven-metadata.json",
         ] {
             assert_eq!(urls(&settings, private), [private]);
         }
+    }
+
+    #[test]
+    fn loader_and_maven_hosts_map_across_all_download_mirrors() {
+        let neoforge = "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.264/neoforge-21.1.264-installer.jar";
+        let forge = "https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.1-47.3.0/forge-1.20.1-47.3.0-installer.jar";
+        let legacy_forge = "https://files.minecraftforge.net/maven/net/minecraftforge/forge/1.12.2-14.23.5.2860/forge-1.12.2-14.23.5.2860-installer.jar";
+        let fabric_meta = "https://meta.fabricmc.net/v2/versions/game";
+        let fabric_maven = "https://maven.fabricmc.net/net/fabricmc/fabric-loader/0.16.10/fabric-loader-0.16.10.jar";
+        let mojang_lib =
+            "https://libraries.minecraft.net/com/mojang/authlib/6.0.54/authlib-6.0.54.jar";
+        let central = "https://repo1.maven.org/maven2/org/ow2/asm/asm/9.7/asm-9.7.jar";
+
+        let bmcl = Settings {
+            download_source: "bmclapi".into(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            urls(&bmcl, neoforge),
+            [
+                "https://bmclapi2.bangbang93.com/maven/net/neoforged/neoforge/21.1.264/neoforge-21.1.264-installer.jar"
+            ]
+        );
+        assert_eq!(
+            urls(&bmcl, forge),
+            [
+                "https://bmclapi2.bangbang93.com/maven/net/minecraftforge/forge/1.20.1-47.3.0/forge-1.20.1-47.3.0-installer.jar"
+            ]
+        );
+        assert_eq!(
+            urls(&bmcl, legacy_forge),
+            [
+                "https://bmclapi2.bangbang93.com/maven/net/minecraftforge/forge/1.12.2-14.23.5.2860/forge-1.12.2-14.23.5.2860-installer.jar"
+            ]
+        );
+        assert_eq!(
+            urls(&bmcl, fabric_meta),
+            ["https://bmclapi2.bangbang93.com/fabric-meta/v2/versions/game"]
+        );
+        assert_eq!(
+            urls(&bmcl, fabric_maven),
+            [
+                "https://bmclapi2.bangbang93.com/maven/net/fabricmc/fabric-loader/0.16.10/fabric-loader-0.16.10.jar"
+            ]
+        );
+        assert_eq!(
+            urls(&bmcl, central),
+            ["https://bmclapi2.bangbang93.com/maven/org/ow2/asm/asm/9.7/asm-9.7.jar"]
+        );
+
+        for (source, host) in [
+            ("ustc", "https://mirrors.ustc.edu.cn/bmclapi"),
+            ("zju", "https://mirrors.zju.edu.cn/bmclapi"),
+            ("nju", "https://mirror.nju.edu.cn/bmclapi"),
+            ("lzu", "https://mirror.lzu.edu.cn/bmclapi"),
+            ("hit", "https://mirrors.hit.edu.cn/bmclapi"),
+            ("cernet", "https://mirrors.cernet.edu.cn/bmclapi"),
+        ] {
+            let settings = Settings {
+                download_source: source.into(),
+                ..Settings::default()
+            };
+            validate(&settings).unwrap();
+            assert_eq!(
+                urls(&settings, neoforge),
+                [
+                    format!("{host}/net/neoforged/neoforge/21.1.264/neoforge-21.1.264-installer.jar"),
+                    "https://bmclapi2.bangbang93.com/maven/net/neoforged/neoforge/21.1.264/neoforge-21.1.264-installer.jar".into()
+                ]
+            );
+            // Mojang-only hosts fall back to BMCLAPI rather than 404ing on university Maven mirrors.
+            assert_eq!(
+                urls(&settings, mojang_lib),
+                [
+                    "https://bmclapi2.bangbang93.com/maven/com/mojang/authlib/6.0.54/authlib-6.0.54.jar"
+                ]
+            );
+            assert_eq!(
+                urls(&settings, fabric_meta),
+                ["https://bmclapi2.bangbang93.com/fabric-meta/v2/versions/game"]
+            );
+        }
+
+        let auto = Settings {
+            download_source: "auto".into(),
+            ..Settings::default()
+        };
+        let auto_central = urls(&auto, central);
+        assert_eq!(auto_central[0], central);
+        assert!(auto_central.contains(
+            &"https://maven.aliyun.com/repository/public/org/ow2/asm/asm/9.7/asm-9.7.jar".into()
+        ));
+        assert!(auto_central.contains(&"https://mirrors.cloud.tencent.com/nexus/repository/maven-public/org/ow2/asm/asm/9.7/asm-9.7.jar".into()));
+        assert!(auto_central.contains(
+            &"https://repo.huaweicloud.com/repository/maven/org/ow2/asm/asm/9.7/asm-9.7.jar".into()
+        ));
+    }
+
+    #[tokio::test]
+    async fn network_hints_classify_timeout_and_connection_errors_without_duplication() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stalled = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let timeout_err: anyhow::Error = client
+            .get(format!("http://{addr}/slow"))
+            .timeout(std::time::Duration::from_millis(50))
+            .send()
+            .await
+            .unwrap_err()
+            .into();
+        stalled.abort();
+        let explained = explain_error(timeout_err);
+        assert!(explained.to_string().contains("超时"));
+        assert_eq!(
+            format!("{:#}", explain_error(explained))
+                .matches("请求服务器超时")
+                .count(),
+            1
+        );
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let refused_err: anyhow::Error = client
+            .get(format!("http://{closed_addr}/refused"))
+            .send()
+            .await
+            .unwrap_err()
+            .into();
+        let explained = explain_error(refused_err);
+        assert!(explained.to_string().contains("拒绝连接"));
+        assert!(format!("{explained:#}").contains("refused"));
     }
 
     #[test]

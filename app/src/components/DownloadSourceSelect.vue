@@ -13,6 +13,12 @@ const sources = computed(() =>
         { value: "auto", label: "自动选择" },
         { value: "official", label: "Minecraft 官方" },
         { value: "bmclapi", label: "BMCLAPI" },
+        { value: "cernet", label: "CERNET 教育网镜像" },
+        { value: "ustc", label: "中科大镜像 (USTC)" },
+        { value: "zju", label: "浙江大学镜像 (ZJU)" },
+        { value: "nju", label: "南京大学镜像 (NJU)" },
+        { value: "lzu", label: "兰州大学镜像 (LZU)" },
+        { value: "hit", label: "哈工大镜像 (HIT)" },
       ]
     : [
         { value: "auto", label: "自动选择" },
